@@ -1,372 +1,451 @@
-package mod.pranav.dependency.resolver
+package dev.aldi.sayuti.editor.manage;
 
-import android.os.Environment
-import com.android.tools.r8.CompilationMode
-import com.android.tools.r8.D8
-import com.android.tools.r8.D8Command
-import com.android.tools.r8.OutputMode
-import com.google.gson.Gson
-import kotlinx.coroutines.runBlocking
-import mod.hey.studios.build.BuildSettings
-import mod.hey.studios.util.Helper
-import mod.jbk.build.BuiltInLibraries
-import org.cosmic.ide.dependency.resolver.api.Artifact
-import org.cosmic.ide.dependency.resolver.api.EventReciever
-import org.cosmic.ide.dependency.resolver.api.Repository
-import org.cosmic.ide.dependency.resolver.eventReciever
-import org.cosmic.ide.dependency.resolver.getArtifact
-import org.cosmic.ide.dependency.resolver.repositories
-import pro.sketchware.utility.FileUtil
-import java.io.File
-import java.nio.file.Files
-import java.nio.file.Path
-import java.nio.file.Paths
-import java.util.regex.Pattern
-import java.util.zip.ZipFile
-import kotlin.io.path.readText
-import kotlin.io.path.writeText
+import static android.net.ConnectivityManager.NetworkCallback;
 
-class DependencyResolver(
-    private val groupId: String,
-    private val artifactId: String,
-    private val version: String,
-    private val skipDependencies: Boolean,
-    private val buildSettings: BuildSettings,
-    /** The consuming project's minSdkVersion; drives D8 desugaring of library bytecode. */
-    private val minApiLevel: Int = 21
-) {
-    companion object {
-        private const val GOOGLE_MAVEN_URL = "https://dl.google.com/dl/android/maven2"
+import android.app.Activity;
+import android.content.Context;
+import android.net.ConnectivityManager;
+import static dev.aldi.sayuti.editor.manage.LocalLibrariesUtil.createLibraryMap;
 
-        private val DEFAULT_REPOS = """
-          |[
-          |    {"url": "$GOOGLE_MAVEN_URL", "name": "Google Maven"},
-          |    {"url": "https://repo.hortonworks.com/content/repositories/releases", "name": "HortanWorks"},
-          |    {"url": "https://maven.atlassian.com/content/repositories/atlassian-public", "name": "Atlassian"},
-          |    {"url": "https://jcenter.bintray.com", "name": "JCenter"},
-          |    {"url": "https://oss.sonatype.org/content/repositories/releases", "name": "Sonatype"},
-          |    {"url": "https://repo.spring.io/plugins-release", "name": "Spring Plugins"},
-          |    {"url": "https://repo.spring.io/libs-milestone", "name": "Spring Milestone"},
-          |    {"url": "https://repo.maven.apache.org/maven2", "name": "Apache Maven"}
-          |]
-        """.trimMargin()
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import android.view.LayoutInflater;
+import android.view.View;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.view.ViewGroup;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.recyclerview.widget.LinearLayoutManager;
+
+import com.google.android.material.bottomsheet.BottomSheetDialogFragment;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.gson.Gson;
+
+import org.cosmic.ide.dependency.resolver.api.Artifact;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+import mod.hey.studios.build.BuildSettings;
+import mod.hey.studios.util.Helper;
+import mod.jbk.build.BuiltInLibraries;
+import mod.pranav.dependency.resolver.DependencyResolver;
+import pro.sketchware.R;
+import pro.sketchware.databinding.LibraryDownloaderDialogBinding;
+import pro.sketchware.utility.FileUtil;
+import pro.sketchware.utility.SketchwareUtil;
+
+public class LibraryDownloaderDialogFragment extends BottomSheetDialogFragment {
+    private LibraryDownloaderDialogBinding binding;
+
+    private DependencyDownloadAdapter dependencyAdapter;
+    private final List<DependencyDownloadItem> downloadItems = new ArrayList<>();
+    private ExecutorService downloadExecutor;
+
+    private final Gson gson = new Gson();
+    private BuildSettings buildSettings;
+    private int minSdk = 21;
+
+    private boolean notAssociatedWithProject;
+    private String dependencyName;
+    private String localLibFile;
+    private OnLibraryDownloadedTask onLibraryDownloadedTask;
+
+    private ConnectivityManager connectivityManager;
+    private NetworkCallback networkCallback;
+
+    @Nullable
+    @Override
+    public View onCreateView(@NonNull LayoutInflater inflater, @Nullable ViewGroup container, @Nullable Bundle savedInstanceState) {
+        binding = LibraryDownloaderDialogBinding.inflate(inflater, container, false);
+        return binding.getRoot();
     }
 
-    private val downloadPath: String =
-        FileUtil.getExternalStorageDir() + "/.sketchware/libs/local_libs"
-
-    private val repositoriesJson = Paths.get(
-        Environment.getExternalStorageDirectory().absolutePath,
-        ".sketchware",
-        "libs",
-        "repositories.json"
-    )
-
-    init {
-        if (Files.notExists(repositoriesJson)) {
-            Files.createDirectories(repositoriesJson.parent)
-            repositoriesJson.writeText(DEFAULT_REPOS)
+    @Override
+    public void onDestroyView() {
+        super.onDestroyView();
+        if (downloadExecutor != null && !downloadExecutor.isShutdown()) {
+            downloadExecutor.shutdownNow();
         }
-        val configuredRepositories: ArrayList<HashMap<String, Any>> =
-            Gson().fromJson(repositoriesJson.readText(), Helper.TYPE_MAP_LIST)
-        if (configuredRepositories.none { it["url"] == GOOGLE_MAVEN_URL }) {
-            configuredRepositories.add(
-                hashMapOf("url" to GOOGLE_MAVEN_URL, "name" to "Google Maven")
-            )
-            repositoriesJson.writeText(Gson().toJson(configuredRepositories))
-        }
-        configuredRepositories.forEach {
-            val url: String? = it["url"] as String?
-            if (url != null && repositories.none { r -> r.getURL().trimEnd('/') == url.trimEnd('/') }) {
-                repositories.add(object : Repository {
-                    override fun getName(): String {
-                        return it["name"] as String
-                    }
+        unregisterNetworkCallback();
+        binding = null;
+    }
 
-                    override fun getURL(): String {
-                        return if (url.endsWith("/")) {
-                            url.substringBeforeLast("/")
-                        } else {
-                            url
+    @Override
+    public void onViewCreated(@NonNull View view, @Nullable Bundle savedInstanceState) {
+        super.onViewCreated(view, savedInstanceState);
+
+        if (getArguments() == null) return;
+
+        dependencyAdapter = new DependencyDownloadAdapter();
+        binding.dependenciesRecyclerView.setAdapter(dependencyAdapter);
+        binding.dependenciesRecyclerView.setLayoutManager(new LinearLayoutManager(getContext()));
+
+        downloadExecutor = Executors.newSingleThreadExecutor();
+
+        notAssociatedWithProject = getArguments().getBoolean("notAssociatedWithProject", false);
+        buildSettings = (BuildSettings) getArguments().getSerializable("buildSettings");
+        localLibFile = getArguments().getString("localLibFile");
+        minSdk = getArguments().getInt("minSdk", 21);
+
+        binding.btnDownload.setOnClickListener(v -> initDownloadFlow());
+
+        connectivityManager = (ConnectivityManager) requireContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+        registerNetworkCallback();
+    }
+
+    private void registerNetworkCallback() {
+        networkCallback = new NetworkCallback() {
+            @Override
+            public void onAvailable(@NonNull Network network) {
+                super.onAvailable(network);
+                Activity activity = getActivity();
+                if (isAdded() && activity != null && binding != null) {
+                    activity.runOnUiThread(() -> {
+                        if (isAdded() && binding != null) {
+                            binding.btnDownload.setEnabled(true);
                         }
-                    }
-                })
-            }
-        }
-    }
-
-    open class DependencyResolverCallback : EventReciever() {
-        override fun artifactFound(artifact: Artifact) {}
-        override fun onArtifactNotFound(artifact: Artifact) {}
-        override fun onFetchingLatestVersion(artifact: Artifact) {}
-        override fun onFetchedLatestVersion(artifact: Artifact, version: String) {}
-        override fun onResolving(artifact: Artifact, dependency: Artifact) {}
-        override fun onResolutionComplete(artifact: Artifact) {}
-        override fun onSkippingResolution(artifact: Artifact) {}
-        override fun onVersionNotFound(artifact: Artifact) {}
-        override fun onDependenciesNotFound(artifact: Artifact) {}
-        override fun onInvalidScope(artifact: Artifact, scope: String) {}
-        override fun onInvalidPOM(artifact: Artifact) {}
-        override fun onDownloadStart(artifact: Artifact) {}
-        override fun onDownloadEnd(artifact: Artifact) {}
-        override fun onDownloadError(artifact: Artifact, error: Throwable) {}
-        open fun unzipping(artifact: Artifact) {}
-        open fun dexing(artifact: Artifact) {}
-        open fun onTaskCompleted(artifacts: List<String>) {}
-        open fun dexingFailed(artifact: Artifact, e: Exception) {}
-        open fun invalidPackaging(artifact: Artifact) {}
-        open fun onResolutionError(error: Exception) {}
-    }
-
-    fun resolveDependency(callback: DependencyResolverCallback) = runBlocking {
-        eventReciever = callback
-        val dependency = try {
-            getArtifact(groupId, artifactId, version)
-        } catch (error: Exception) {
-            callback.onResolutionError(
-                if (error is NullPointerException) IllegalStateException(
-                    "Artifact ditemukan di repository, tetapi file POM-nya tidak bisa diunduh atau dibaca: " +
-                            "$groupId:$artifactId:$version", error
-                ) else error
-            )
-            return@runBlocking
-        } ?: return@runBlocking
-
-        if (dependency.extension != "jar" && dependency.extension != "aar") {
-            callback.invalidPackaging(dependency)
-            return@runBlocking
-        }
-
-        val libraryJars = listOf(
-            BuiltInLibraries.EXTRACTED_COMPILE_ASSETS_PATH.toPath()
-                .resolve("core-lambda-stubs.jar"), Paths.get(
-                buildSettings.getValue(
-                    BuildSettings.SETTING_ANDROID_JAR_PATH,
-                    BuiltInLibraries.EXTRACTED_COMPILE_ASSETS_PATH.resolve("android.jar").absolutePath
-                )
-            )
-        )
-        val dependencyClasspath = mutableListOf<Path>()
-
-        val classpath = buildSettings.getValue(BuildSettings.SETTING_CLASSPATH, "")
-
-        classpath.split(":").forEach {
-            if (it.isEmpty()) return@forEach
-            dependencyClasspath.add(Paths.get(it))
-        }
-
-        val mainFile = File(downloadPath + "/${dirName(dependency)}/classes.${dependency.extension}")
-            .apply { parentFile?.mkdirs() }
-        if (!downloadVerified(dependency, mainFile, callback)) return@runBlocking
-
-        if (dependency.extension == "aar") {
-            callback.unzipping(dependency)
-            unzip(
-                Paths.get(
-                    downloadPath,
-                    "${dirName(dependency)}",
-                    "classes.aar"
-                )
-            )
-            Files.delete(
-                Paths.get(
-                    downloadPath,
-                    "${dirName(dependency)}",
-                    "classes.aar"
-                )
-            )
-            val packageName = findPackageName(
-                Paths.get(downloadPath, "${dirName(dependency)}")
-                    .toAbsolutePath().toString(),
-                dependency.groupId
-            )
-            Paths.get(downloadPath, "${dirName(dependency)}", "config")
-                .writeText(packageName)
-        }
-
-        val jar = Paths.get(
-            downloadPath,
-            "${dirName(dependency)}",
-            "classes.jar"
-        )
-
-        callback.dexing(dependency)
-        try {
-            compileJar(jar, dependencyClasspath, libraryJars)
-            callback.onResolutionComplete(dependency)
-        } catch (e: Exception) {
-            callback.dexingFailed(dependency, e)
-        }
-
-        if (skipDependencies) {
-            callback.onSkippingResolution(dependency)
-            callback.onTaskCompleted(listOf("${dirName(dependency)}"))
-            return@runBlocking
-        }
-        dependency.resolveDependencyTree()
-
-        dependency.getAllDependencies().forEach { dep ->
-            println("Resolving dependency: ${dep.artifactId} v${dep.version}")
-            if (dep.extension != "jar" && dep.extension != "aar") {
-                callback.invalidPackaging(dep)
-                return@forEach
-            }
-
-            if (dep.version.isEmpty()) {
-                callback.onVersionNotFound(dep)
-                return@forEach
-            }
-
-            val path = Paths.get(
-                downloadPath,
-                "${dirName(dep)}",
-                "classes.${dep.extension}"
-            )
-
-            Files.createDirectories(path.parent)
-
-            if (!downloadVerified(dep, File(path.toString()), callback)) return@runBlocking
-
-            if (dep.extension == "aar") {
-                callback.unzipping(dep)
-                unzip(path)
-                Files.delete(path)
-                val packageName =
-                    findPackageName(path.parent.toAbsolutePath().toString(), dep.groupId)
-                path.parent.resolve("config").writeText(packageName)
-            }
-
-            val jar = if (dep.extension == "jar") path else Paths.get(
-                downloadPath, "${dirName(dep)}", "classes.jar"
-            )
-            if (Files.notExists(jar)) {
-                callback.onDependenciesNotFound(dep)
-                return@forEach
-            }
-
-            dependencyClasspath.add(jar)
-        }
-
-        dependency.getAllDependencies().forEach { dep ->
-            val jar = Paths.get(downloadPath, "${dirName(dep)}", "classes.jar")
-
-            callback.dexing(dep)
-            try {
-                compileJar(
-                    jar, dependencyClasspath.toMutableList().apply { remove(jar) }, libraryJars
-                )
-                callback.onResolutionComplete(dep)
-            } catch (e: Exception) {
-                callback.dexingFailed(dep, e)
-                return@forEach
-            }
-        }
-
-        callback.onTaskCompleted(
-            // dirName, not the bare name: downloads/compilation write into -api<min> dirs
-            // since the DEX cache split; the completion callback must name the same dirs.
-            dependency.getAllDependencies().map { dirName(it) })
-    }
-
-    private fun findPackageName(path: String, defaultValue: String): String {
-        val manifest =
-            File(path).walk().filter { it.isFile && it.name == "AndroidManifest.xml" }.firstOrNull()
-        val content = manifest?.readText() ?: return defaultValue
-        val p = Pattern.compile("<manifest.*package=\"(.*?)\"", Pattern.DOTALL)
-        val m = p.matcher(content)
-        if (m.find()) {
-            return m.group(1)!!
-        }
-
-        return defaultValue
-    }
-
-    /**
-     * Per-project directory name for a resolved artifact. The compiled classes.dex is
-     * desugared for [minApiLevel] (the consuming project's minSdk), so the level must be
-     * part of the cache path: otherwise a project with a higher minSdk overwrites the
-     * DEX a lower-minSdk project still builds against (stale output = runtime crashes
-     * on old devices).
-     */
-    private fun dirName(dep: Artifact) = "${dep.artifactId}-v${dep.version}-api$minApiLevel"
-
-    private fun isValidArchive(file: File): Boolean {
-        if (!file.isFile || file.length() < 4) return false
-        return file.inputStream().use { input ->
-            val h = ByteArray(4)
-            input.read(h) == 4 && h[0] == 0x50.toByte() && h[1] == 0x4B.toByte() &&
-                    (h[2] == 3.toByte() || h[2] == 5.toByte())
-        }
-    }
-
-    /**
-     * Downloads with up to 3 attempts and validates the result. The resolver library swallows
-     * download exceptions and leaves an empty file behind, which later crashed unzip/D8 and
-     * left the dialog loading forever. Errors are reported once, after the last attempt.
-     */
-    private fun downloadVerified(dep: Artifact, file: File, callback: DependencyResolverCallback): Boolean {
-        val quiet = object : DependencyResolverCallback() {
-            var error: Throwable? = null
-            override fun onDownloadStart(artifact: Artifact) = callback.onDownloadStart(artifact)
-            override fun onDownloadEnd(artifact: Artifact) = callback.onDownloadEnd(artifact)
-            override fun onDownloadError(artifact: Artifact, error: Throwable) {
-                this.error = error
-            }
-        }
-        var lastError: Throwable? = null
-        try {
-            for (attempt in 1..3) {
-                file.delete()
-                quiet.error = null
-                eventReciever = quiet
-                try {
-                    dep.downloadTo(file)
-                } catch (e: Exception) {
-                    quiet.error = e
+                    });
                 }
-                if (quiet.error == null && isValidArchive(file)) return true
-                lastError = quiet.error
-                    ?: java.io.IOException("File unduhan $dep kosong atau bukan arsip ${dep.extension} yang valid")
-                if (attempt < 3) Thread.sleep(1000L * attempt)
             }
-        } finally {
-            eventReciever = callback
-        }
-        file.delete()
-        callback.onDownloadError(dep, lastError!!)
-        return false
-    }
 
-    private fun unzip(path: Path) {
-        val root = path.parent.toAbsolutePath().normalize()
-        val zipFile = ZipFile(path.toFile())
-        zipFile.use { zip ->
-            zip.entries().asSequence().forEach { entry ->
-                val entryDestination = path.parent.resolve(entry.name)
-                if (!entryDestination.toAbsolutePath().normalize().startsWith(root)) {
-                    throw SecurityException("Entri arsip di luar folder tujuan: ${entry.name}")
-                }
-                if (entry.isDirectory) {
-                    Files.createDirectories(entryDestination)
-                } else {
-                    Files.createDirectories(entryDestination.parent)
-                    zip.getInputStream(entry).use { input ->
-                        Files.newOutputStream(entryDestination).use { output ->
-                            input.copyTo(output)
+            @Override
+            public void onLost(@NonNull Network network) {
+                super.onLost(network);
+                Activity activity = getActivity();
+                if (isAdded() && activity != null && binding != null) {
+                    activity.runOnUiThread(() -> {
+                        if (isAdded() && binding != null) {
+                            binding.btnDownload.setEnabled(false);
                         }
-                    }
+                    });
                 }
+            }
+        };
+        connectivityManager.registerDefaultNetworkCallback(networkCallback);
+        // Initial check
+        binding.btnDownload.setEnabled(isNetworkAvailable());
+    }
+
+    private void unregisterNetworkCallback() {
+        if (connectivityManager != null && networkCallback != null) {
+            connectivityManager.unregisterNetworkCallback(networkCallback);
+        }
+    }
+
+    public void setOnLibraryDownloadedTask(OnLibraryDownloadedTask onLibraryDownloadedTask) {
+        this.onLibraryDownloadedTask = onLibraryDownloadedTask;
+    }
+
+    private void initDownloadFlow() {
+        dependencyName = Helper.getText(binding.dependencyInput)
+                .replaceAll("^\\s*(implementation|api|compileOnly)\\s*\\(?", "")
+                .replaceAll("[\\s'\"()]", "");
+        if (dependencyName.isEmpty()) {
+            binding.dependencyInputLayout.setError(Helper.getResString(R.string.library_downloader_enter_dependency));
+            binding.dependencyInputLayout.setErrorEnabled(true);
+            return;
+        }
+
+        var parts = dependencyName.split(":");
+        if (parts.length != 3) {
+            binding.dependencyInputLayout.setError(Helper.getResString(R.string.library_downloader_invalid_dependency_format));
+            binding.dependencyInputLayout.setErrorEnabled(true);
+            return;
+        }
+
+        showDownloadConfirmationDialog(parts[0], parts[1], parts[2]);
+    }
+
+    private void showDownloadConfirmationDialog(String group, String artifact, String version) {
+        boolean skipSubdependencies = binding.cbSkipSubdependencies.isChecked();
+
+        String message;
+        if (skipSubdependencies) {
+            message = Helper.getResString(R.string.library_downloader_confirm_download_dependency, dependencyName);
+        } else {
+            message = Helper.getResString(R.string.library_downloader_confirm_download_dependency_with_subs, dependencyName);
+        }
+
+        new MaterialAlertDialogBuilder(requireContext())
+                .setTitle(R.string.common_word_confirm_download)
+                .setMessage(message)
+                .setPositiveButton(R.string.common_word_download, (dialog, which) -> startDownloadProcess(group, artifact, version))
+                .setNegativeButton(R.string.common_word_cancel, null)
+                .show();
+    }
+
+    private void startDownloadProcess(String group, String artifact, String version) {
+        binding.dependencyInputLayout.setErrorEnabled(false);
+
+        binding.dependencyInfo.setVisibility(View.GONE);
+        binding.overallProgress.setVisibility(View.VISIBLE);
+        binding.dependenciesRecyclerView.setVisibility(View.VISIBLE);
+
+        setDownloadState(true);
+
+        var resolver = new DependencyResolver(group, artifact, version,
+                binding.cbSkipSubdependencies.isChecked(), buildSettings, minSdk);
+        var handler = new Handler(Looper.getMainLooper());
+
+        downloadExecutor.execute(() -> {
+          try {
+            BuiltInLibraries.maybeExtractAndroidJar((message, progress) ->
+                    handler.post(() -> {
+                        if (!isAdded() || binding == null) return;
+                        binding.overallProgress.setIndeterminate(true);
+                    }));
+            BuiltInLibraries.maybeExtractCoreLambdaStubsJar();
+
+            resolver.resolveDependency(new DependencyResolver.DependencyResolverCallback() {
+                @Override
+                public void onResolving(@NonNull Artifact artifact, @NonNull Artifact dependency) {
+                    handler.post(() -> {
+                        if (!isAdded() || binding == null) return;
+                        DependencyDownloadItem item = findOrCreateDependencyItem(dependency);
+                        item.setState(DependencyDownloadItem.DownloadState.RESOLVING);
+                        dependencyAdapter.updateDependency(item);
+                    });
+                }
+
+                @Override
+                public void onResolutionComplete(@NonNull Artifact dep) {
+                    handler.post(() -> {
+                        if (!isAdded() || binding == null) return;
+                        updateDependencyState(dep, DependencyDownloadItem.DownloadState.COMPLETED);
+                    });
+                }
+
+                @Override
+                public void onArtifactNotFound(@NonNull Artifact dep) {
+                    handler.post(() -> {
+                        if (!isAdded() || binding == null) return;
+                        setDownloadState(false);
+                        SketchwareUtil.showAnErrorOccurredDialog(getActivity(), Helper.getResString(R.string.library_downloader_dependency_not_found, dep));
+                    });
+                }
+
+                @Override
+                public void onSkippingResolution(@NonNull Artifact dep) {
+                    handler.post(() -> {
+                        if (!isAdded() || binding == null) return;
+                        DependencyDownloadItem item = findOrCreateDependencyItem(dep);
+                        item.setState(DependencyDownloadItem.DownloadState.COMPLETED);
+                        dependencyAdapter.updateDependency(item);
+                    });
+                }
+
+                @Override
+                public void onVersionNotFound(@NonNull Artifact dep) {
+                    handler.post(() -> {
+                        if (!isAdded() || binding == null) return;
+                        DependencyDownloadItem item = findOrCreateDependencyItem(dep);
+                        item.setError(Helper.getResString(R.string.library_downloader_version_not_available));
+                        dependencyAdapter.updateDependency(item);
+                    });
+                }
+
+                @Override
+                public void onResolutionError(@NonNull Exception error) {
+                    handler.post(() -> {
+                        if (!isAdded() || binding == null) return;
+                        setDownloadState(false);
+                        SketchwareUtil.showAnErrorOccurredDialog(getActivity(),
+                                Helper.getResString(R.string.library_downloader_failed_to_resolve_dependency, dependencyName, Log.getStackTraceString(error)));
+                    });
+                }
+
+                @Override
+                public void onDependenciesNotFound(@NonNull Artifact dep) {
+                    handler.post(() -> {
+                        if (!isAdded() || binding == null) return;
+                        DependencyDownloadItem item = findOrCreateDependencyItem(dep);
+                        item.setError(Helper.getResString(R.string.library_downloader_dependencies_not_found));
+                        dependencyAdapter.updateDependency(item);
+                    });
+                }
+
+                @Override
+                public void onInvalidScope(@NonNull Artifact dep, @NonNull String scope) {
+                    handler.post(() -> {
+                        if (!isAdded() || binding == null) return;
+                        DependencyDownloadItem item = findOrCreateDependencyItem(dep);
+                        item.setError(Helper.getResString(R.string.library_downloader_invalid_scope, scope));
+                        dependencyAdapter.updateDependency(item);
+                    });
+                }
+
+                @Override
+                public void invalidPackaging(@NonNull Artifact dep) {
+                    handler.post(() -> {
+                        if (!isAdded() || binding == null) return;
+                        DependencyDownloadItem item = findOrCreateDependencyItem(dep);
+                        item.setError(Helper.getResString(R.string.library_downloader_invalid_packaging));
+                        dependencyAdapter.updateDependency(item);
+                    });
+                }
+
+                @Override
+                public void onDownloadStart(@NonNull Artifact dep) {
+                    handler.post(() -> {
+                        if (!isAdded() || binding == null) return;
+                        setDownloadState(true);
+                        DependencyDownloadItem item = findOrCreateDependencyItem(dep);
+                        item.setState(DependencyDownloadItem.DownloadState.DOWNLOADING);
+                        dependencyAdapter.updateDependency(item);
+                        updateOverallProgress();
+                    });
+                }
+
+                @Override
+                public void onDownloadEnd(@NonNull Artifact dep) {
+                    handler.post(() -> {
+                        if (!isAdded() || binding == null) return;
+                        updateDependencyState(dep, DependencyDownloadItem.DownloadState.COMPLETED);
+                        updateOverallProgress();
+                    });
+                }
+
+                @Override
+                public void onDownloadError(@NonNull Artifact dep, @NonNull Throwable e) {
+                    handler.post(() -> {
+                        if (!isAdded() || binding == null) return;
+                        DependencyDownloadItem item = findOrCreateDependencyItem(dep);
+                        item.setError(e.getMessage());
+                        dependencyAdapter.updateDependency(item);
+                        setDownloadState(false);
+                        SketchwareUtil.showAnErrorOccurredDialog(getActivity(),
+                                "Downloading dependency '" + dep + "' failed: " + Log.getStackTraceString(e));
+                    });
+                }
+
+                @Override
+                public void unzipping(@NonNull Artifact artifact) {
+                    handler.post(() -> {
+                        if (!isAdded() || binding == null) return;
+                        updateDependencyState(artifact, DependencyDownloadItem.DownloadState.UNZIPPING);
+                    });
+                }
+
+                @Override
+                public void dexing(@NonNull Artifact dep) {
+                    handler.post(() -> {
+                        if (!isAdded() || binding == null) return;
+                        updateDependencyState(dep, DependencyDownloadItem.DownloadState.DEXING);
+                    });
+                }
+
+                @Override
+                public void dexingFailed(@NonNull Artifact dependency, @NonNull Exception e) {
+                    handler.post(() -> {
+                        if (!isAdded() || binding == null) return;
+                        DependencyDownloadItem item = findOrCreateDependencyItem(dependency);
+                        item.setError(Helper.getResString(R.string.library_downloader_dexing_failed, e.getMessage()));
+                        dependencyAdapter.updateDependency(item);
+                        setDownloadState(false);
+                        SketchwareUtil.showAnErrorOccurredDialog(getActivity(),
+                                Helper.getResString(R.string.library_downloader_dexing_dependency_failed, dependency, Log.getStackTraceString(e)));
+                    });
+                }
+
+                @Override
+                public void onTaskCompleted(@NonNull List<String> dependencies) {
+                    handler.post(() -> {
+                        SketchwareUtil.toast(Helper.getResString(R.string.library_downloader_library_downloaded));
+                        if (!notAssociatedWithProject) {
+                            var fileContent = FileUtil.readFile(localLibFile);
+                            var enabledLibs = gson.fromJson(fileContent, Helper.TYPE_MAP_LIST);
+                            enabledLibs.addAll(dependencies.stream()
+                                    .map(name -> createLibraryMap(name, dependencyName))
+                                    .toList());
+                            FileUtil.writeFile(localLibFile, gson.toJson(enabledLibs));
+                        }
+                        if (!isAdded() || getActivity() == null) return;
+                        dismiss();
+                        if (onLibraryDownloadedTask != null) onLibraryDownloadedTask.invoke();
+                    });
+                }
+            });
+          } catch (Throwable t) {
+            handler.post(() -> {
+                if (!isAdded() || binding == null) return;
+                setDownloadState(false);
+                SketchwareUtil.showAnErrorOccurredDialog(getActivity(),
+                        Helper.getResString(R.string.library_downloader_failed_to_resolve_dependency, dependencyName, Log.getStackTraceString(t)));
+            });
+          }
+        });
+    }
+
+    private DependencyDownloadItem findOrCreateDependencyItem(Artifact artifact) {
+        for (DependencyDownloadItem item : downloadItems) {
+            if (item.getArtifact().equals(artifact)) {
+                return item;
+            }
+        }
+        DependencyDownloadItem newItem = new DependencyDownloadItem(artifact);
+        downloadItems.add(newItem);
+        dependencyAdapter.addDependency(newItem);
+        return newItem;
+    }
+
+    private void updateDependencyState(Artifact artifact, DependencyDownloadItem.DownloadState state) {
+        for (DependencyDownloadItem item : downloadItems) {
+            if (item.getArtifact().equals(artifact)) {
+                item.setState(state);
+                dependencyAdapter.updateDependency(item);
+                break;
             }
         }
     }
 
-    private fun compileJar(jarFile: Path, jars: List<Path>, libraryJars: List<Path>) {
-        Files.createDirectories(jarFile.parent)
-        D8.run(
-            D8Command.builder().setIntermediate(true).setMode(CompilationMode.RELEASE)
-                .setMinApiLevel(minApiLevel)
-                .addProgramFiles(jarFile).addLibraryFiles(libraryJars).addClasspathFiles(jars)
-                .setOutput(jarFile.parent, OutputMode.DexIndexed).build()
-        )
+    private void updateOverallProgress() {
+        int completed = 0;
+        for (DependencyDownloadItem item : downloadItems) {
+            if (item.isCompleted()) completed++;
+        }
+
+        if (!downloadItems.isEmpty()) {
+            binding.overallProgress.setIndeterminate(false);
+            binding.overallProgress.setProgress((completed * 100) / downloadItems.size());
+        }
+    }
+
+    private void setDownloadState(boolean downloading) {
+        if (downloading) {
+            binding.btnDownload.setVisibility(View.GONE);
+        } else {
+            binding.btnDownload.setVisibility(View.VISIBLE);
+            binding.btnDownload.setEnabled(true);
+        }
+
+        binding.dependencyInput.setEnabled(!downloading);
+        binding.cbSkipSubdependencies.setEnabled(!downloading);
+        setCancelable(!downloading);
+
+        if (!downloading) {
+            binding.dependencyInfo.setVisibility(View.VISIBLE);
+            binding.overallProgress.setVisibility(View.GONE);
+            binding.dependenciesRecyclerView.setVisibility(View.GONE);
+            binding.dependencyInfo.setText(R.string.local_library_manager_dependency_info);
+
+            downloadItems.clear();
+            dependencyAdapter.setDependencies(new ArrayList<>());
+        }
+    }
+
+    private boolean isNetworkAvailable() {
+        NetworkCapabilities capabilities = connectivityManager.getNetworkCapabilities(connectivityManager.getActiveNetwork());
+        return capabilities != null && (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET));
+    }
+
+    public interface OnLibraryDownloadedTask {
+        void invoke();
     }
 }
