@@ -77,7 +77,7 @@ class DependencyResolver(
         }
         configuredRepositories.forEach {
             val url: String? = it["url"] as String?
-            if (url != null) {
+            if (url != null && repositories.none { r -> r.getURL().trimEnd('/') == url.trimEnd('/') }) {
                 repositories.add(object : Repository {
                     override fun getName(): String {
                         return it["name"] as String
@@ -123,7 +123,12 @@ class DependencyResolver(
         val dependency = try {
             getArtifact(groupId, artifactId, version)
         } catch (error: Exception) {
-            callback.onResolutionError(error)
+            callback.onResolutionError(
+                if (error is NullPointerException) IllegalStateException(
+                    "Artifact ditemukan di repository, tetapi file POM-nya tidak bisa diunduh atau dibaca: " +
+                            "$groupId:$artifactId:$version", error
+                ) else error
+            )
             return@runBlocking
         } ?: return@runBlocking
 
@@ -150,12 +155,9 @@ class DependencyResolver(
             dependencyClasspath.add(Paths.get(it))
         }
 
-        dependency.downloadTo(
-            File(downloadPath + "/${dirName(dependency)}/classes.${dependency.extension}")
-                .apply {
-                    parentFile?.mkdirs()
-                }
-        )
+        val mainFile = File(downloadPath + "/${dirName(dependency)}/classes.${dependency.extension}")
+            .apply { parentFile?.mkdirs() }
+        if (!downloadVerified(dependency, mainFile, callback)) return@runBlocking
 
         if (dependency.extension == "aar") {
             callback.unzipping(dependency)
@@ -223,7 +225,7 @@ class DependencyResolver(
 
             Files.createDirectories(path.parent)
 
-            dep.downloadTo(File(path.toString()))
+            if (!downloadVerified(dep, File(path.toString()), callback)) return@runBlocking
 
             if (dep.extension == "aar") {
                 callback.unzipping(dep)
@@ -288,11 +290,62 @@ class DependencyResolver(
      */
     private fun dirName(dep: Artifact) = "${dep.artifactId}-v${dep.version}-api$minApiLevel"
 
+    private fun isValidArchive(file: File): Boolean {
+        if (!file.isFile || file.length() < 4) return false
+        return file.inputStream().use { input ->
+            val h = ByteArray(4)
+            input.read(h) == 4 && h[0] == 0x50.toByte() && h[1] == 0x4B.toByte() &&
+                    (h[2] == 3.toByte() || h[2] == 5.toByte())
+        }
+    }
+
+    /**
+     * Downloads with up to 3 attempts and validates the result. The resolver library swallows
+     * download exceptions and leaves an empty file behind, which later crashed unzip/D8 and
+     * left the dialog loading forever. Errors are reported once, after the last attempt.
+     */
+    private fun downloadVerified(dep: Artifact, file: File, callback: DependencyResolverCallback): Boolean {
+        val quiet = object : DependencyResolverCallback() {
+            var error: Throwable? = null
+            override fun onDownloadStart(artifact: Artifact) = callback.onDownloadStart(artifact)
+            override fun onDownloadEnd(artifact: Artifact) = callback.onDownloadEnd(artifact)
+            override fun onDownloadError(artifact: Artifact, error: Throwable) {
+                this.error = error
+            }
+        }
+        var lastError: Throwable? = null
+        try {
+            for (attempt in 1..3) {
+                file.delete()
+                quiet.error = null
+                eventReciever = quiet
+                try {
+                    dep.downloadTo(file)
+                } catch (e: Exception) {
+                    quiet.error = e
+                }
+                if (quiet.error == null && isValidArchive(file)) return true
+                lastError = quiet.error
+                    ?: java.io.IOException("File unduhan $dep kosong atau bukan arsip ${dep.extension} yang valid")
+                if (attempt < 3) Thread.sleep(1000L * attempt)
+            }
+        } finally {
+            eventReciever = callback
+        }
+        file.delete()
+        callback.onDownloadError(dep, lastError!!)
+        return false
+    }
+
     private fun unzip(path: Path) {
+        val root = path.parent.toAbsolutePath().normalize()
         val zipFile = ZipFile(path.toFile())
         zipFile.use { zip ->
             zip.entries().asSequence().forEach { entry ->
                 val entryDestination = path.parent.resolve(entry.name)
+                if (!entryDestination.toAbsolutePath().normalize().startsWith(root)) {
+                    throw SecurityException("Entri arsip di luar folder tujuan: ${entry.name}")
+                }
                 if (entry.isDirectory) {
                     Files.createDirectories(entryDestination)
                 } else {
