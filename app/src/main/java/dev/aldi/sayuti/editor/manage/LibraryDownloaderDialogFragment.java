@@ -144,7 +144,9 @@ public class LibraryDownloaderDialogFragment extends BottomSheetDialogFragment {
     }
 
     private void initDownloadFlow() {
-        dependencyName = Helper.getText(binding.dependencyInput);
+        dependencyName = Helper.getText(binding.dependencyInput)
+                .replaceAll("^\\s*(implementation|api|compileOnly)\\s*\\(?", "")
+                .replaceAll("[\\s'\"()]", "");
         if (dependencyName.isEmpty()) {
             binding.dependencyInputLayout.setError(Helper.getResString(R.string.library_downloader_enter_dependency));
             binding.dependencyInputLayout.setErrorEnabled(true);
@@ -193,6 +195,7 @@ public class LibraryDownloaderDialogFragment extends BottomSheetDialogFragment {
         var handler = new Handler(Looper.getMainLooper());
 
         downloadExecutor.execute(() -> {
+          try {
             BuiltInLibraries.maybeExtractAndroidJar((message, progress) ->
                     handler.post(() -> {
                         if (!isAdded() || binding == null) return;
@@ -369,6 +372,14 @@ public class LibraryDownloaderDialogFragment extends BottomSheetDialogFragment {
                     });
                 }
             });
+          } catch (Throwable t) {
+            handler.post(() -> {
+                if (!isAdded() || binding == null) return;
+                setDownloadState(false);
+                SketchwareUtil.showAnErrorOccurredDialog(getActivity(),
+                        Helper.getResString(R.string.library_downloader_failed_to_resolve_dependency, dependencyName, Log.getStackTraceString(t)));
+            });
+          }
         });
     }
 
@@ -437,4 +448,4 @@ public class LibraryDownloaderDialogFragment extends BottomSheetDialogFragment {
     public interface OnLibraryDownloadedTask {
         void invoke();
     }
-}
+    }
