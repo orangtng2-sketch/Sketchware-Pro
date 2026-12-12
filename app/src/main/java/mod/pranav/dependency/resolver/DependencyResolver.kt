@@ -15,6 +15,7 @@ import org.cosmic.ide.dependency.resolver.api.EventReciever
 import org.cosmic.ide.dependency.resolver.api.Repository
 import org.cosmic.ide.dependency.resolver.eventReciever
 import org.cosmic.ide.dependency.resolver.getArtifact
+import org.cosmic.ide.dependency.resolver.okHttpClient
 import org.cosmic.ide.dependency.resolver.repositories
 import pro.sketchware.utility.FileUtil
 import java.io.File
@@ -106,6 +107,57 @@ class DependencyResolver(
         }
     }
 
+    private fun httpGetText(url: String): Pair<Int, String> {
+        val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+        c.connectTimeout = 15_000
+        c.readTimeout = 20_000
+        c.setRequestProperty("User-Agent", "Sketchware-Pro")
+        try {
+            val code = c.responseCode
+            val body = if (code in 200..299) c.inputStream.bufferedReader().use { it.readText() } else ""
+            return code to body
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    /** Menjelaskan kenapa POM yang ada di repository tidak bisa dibaca oleh library (error aslinya ditelan library). */
+    private fun diagnosePom(g: String, a: String, v: String): String {
+        val sb = StringBuilder()
+        for (repo in repositories.toList()) {
+            val url = "${repo.getURL()}/${g.replace('.', '/')}/$a/$v/$a-$v.pom"
+            try {
+                val (code, text) = httpGetText(url)
+                if (code !in 200..299) continue
+                sb.append("POM: ").append(url).append("\nHTTP ").append(code).append(", ").append(text.length).append(" karakter\n")
+                try {
+                    okHttpClient.newCall(okhttp3.Request.Builder().url(url).build()).execute().use {
+                        sb.append("OkHttp library: HTTP ").append(it.code).append("\n")
+                    }
+                } catch (e: Exception) {
+                    sb.append("OkHttp library GAGAL: ").append(e).append("\n")
+                }
+                try {
+                    val mapper = Class.forName("org.cosmic.ide.dependency.resolver.UtilsKt")
+                        .getMethod("getXmlDeserializer").invoke(null)
+                    val pomClass = Class.forName("org.cosmic.ide.dependency.resolver.api.ProjectObjectModel")
+                    mapper.javaClass.getMethod("readValue", String::class.java, Class::class.java)
+                        .invoke(mapper, text, pomClass)
+                    sb.append("Parse XML: OK\n")
+                } catch (e: java.lang.reflect.InvocationTargetException) {
+                    sb.append("Parse XML GAGAL: ").append(e.targetException).append("\n")
+                } catch (e: Exception) {
+                    sb.append("Diagnosa parse tidak bisa dijalankan: ").append(e).append("\n")
+                }
+                sb.append("\n--- awal POM ---\n").append(text.take(1800))
+                return sb.toString()
+            } catch (e: Exception) {
+                sb.append(repo.getName()).append(": ").append(e).append("\n")
+            }
+        }
+        return sb.toString()
+    }
+
     /**
      * The library only checked that maven-metadata.xml exists (never the requested version) and
      * returned false on any parse error without trying the POM. Here the exact version's POM is
@@ -184,7 +236,7 @@ class DependencyResolver(
             callback.onResolutionError(
                 if (error is NullPointerException) IllegalStateException(
                     "Artifact ditemukan di repository, tetapi file POM-nya tidak bisa diunduh atau dibaca: " +
-                            "$groupId:$artifactId:$version", error
+                            "$groupId:$artifactId:$version\n\n" + diagnosePom(groupId, artifactId, version), error
                 ) else error
             )
             return@runBlocking
