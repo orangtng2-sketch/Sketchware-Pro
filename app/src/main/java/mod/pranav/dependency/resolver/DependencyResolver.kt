@@ -12,10 +12,12 @@ import mod.hey.studios.util.Helper
 import mod.jbk.build.BuiltInLibraries
 import org.cosmic.ide.dependency.resolver.api.Artifact
 import org.cosmic.ide.dependency.resolver.api.EventReciever
+import org.cosmic.ide.dependency.resolver.api.MavenMetadata
 import org.cosmic.ide.dependency.resolver.api.Repository
 import org.cosmic.ide.dependency.resolver.eventReciever
 import org.cosmic.ide.dependency.resolver.getArtifact
 import org.cosmic.ide.dependency.resolver.repositories
+import org.cosmic.ide.dependency.resolver.xmlDeserializer
 import pro.sketchware.utility.FileUtil
 import java.io.File
 import java.nio.file.Files
@@ -75,24 +77,73 @@ class DependencyResolver(
             )
             repositoriesJson.writeText(Gson().toJson(configuredRepositories))
         }
+        val mine = ArrayList<Repository>()
         configuredRepositories.forEach {
-            val url: String? = it["url"] as String?
-            if (url != null && repositories.none { r -> r.getURL().trimEnd('/') == url.trimEnd('/') }) {
-                repositories.add(object : Repository {
-                    override fun getName(): String {
-                        return it["name"] as String
-                    }
-
-                    override fun getURL(): String {
-                        return if (url.endsWith("/")) {
-                            url.substringBeforeLast("/")
-                        } else {
-                            url
-                        }
-                    }
-                })
+            val url = (it["url"] as String?)?.trimEnd('/') ?: return@forEach
+            if (mine.none { r -> r.getURL() == url }) {
+                mine.add(LookupRepo(it["name"] as? String ?: url, url))
             }
         }
+        // Repository bawaan library (Maven Central, Jitpack, dll.) tetap dipakai sebagai cadangan.
+        val others = repositories.filter { it !is LookupRepo }
+        repositories.clear()
+        mine.forEach { repositories.add(it) }
+        others.forEach { o ->
+            if (repositories.none { r -> r.getURL().trimEnd('/') == o.getURL().trimEnd('/') }) repositories.add(o)
+        }
+    }
+
+    /** Hasil percobaan per repository, ditampilkan saat artifact tidak ditemukan. */
+    private val attempts = java.util.concurrent.ConcurrentLinkedQueue<String>()
+
+    private fun httpGet(url: String): Pair<Int, String> {
+        val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+        c.connectTimeout = 15_000
+        c.readTimeout = 20_000
+        c.setRequestProperty("User-Agent", "Sketchware-Pro")
+        try {
+            val code = c.responseCode
+            val body = if (code in 200..299) c.inputStream.bufferedReader().use { it.readText() } else ""
+            return code to body
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    /**
+     * The library only checked that maven-metadata.xml exists (never the requested version) and
+     * returned false on any parse error without trying the POM. Here the exact version's POM is
+     * checked, and the failure reason is recorded for the error dialog.
+     */
+    private fun lookup(base: String, name: String, artifact: Artifact): Boolean {
+        val dir = "$base/${artifact.groupId.replace('.', '/')}/${artifact.artifactId}"
+        val v = artifact.version
+        val concrete = v.isNotEmpty() && v != "latest" && v.none { it in "[](),+$" }
+        val url = if (concrete) "$dir/$v/${artifact.artifactId}-$v.pom" else "$dir/maven-metadata.xml"
+        var reason = ""
+        for (attempt in 1..2) {
+            try {
+                val (code, body) = httpGet(url)
+                if (code in 200..299) {
+                    if (!concrete) {
+                        artifact.mavenMetadata = xmlDeserializer.readValue(body, MavenMetadata::class.java)
+                    }
+                    return true
+                }
+                reason = "HTTP $code"
+                if (code < 500) break
+            } catch (e: Exception) {
+                reason = "${e.javaClass.simpleName}: ${e.message}"
+            }
+        }
+        attempts.add("- $name: $reason\n  $url")
+        return false
+    }
+
+    private inner class LookupRepo(private val repoName: String, private val repoUrl: String) : Repository {
+        override fun getName(): String = repoName
+        override fun getURL(): String = repoUrl
+        override fun checkExists(artifact: Artifact): Boolean = lookup(repoUrl, repoName, artifact)
     }
 
     open class DependencyResolverCallback : EventReciever() {
@@ -120,6 +171,18 @@ class DependencyResolver(
 
     fun resolveDependency(callback: DependencyResolverCallback) = runBlocking {
         eventReciever = callback
+        attempts.clear()
+        if (repositories.none { it.checkExists(Artifact(groupId, artifactId, version)) }) {
+            callback.onResolutionError(
+                IllegalStateException(
+                    "Tidak ditemukan: $groupId:$artifactId:$version\n\nHasil tiap repository:\n" +
+                            attempts.joinToString("\n") +
+                            "\n\nJika semuanya UnknownHostException/timeout, HP tidak bisa menjangkau repository " +
+                            "(cek internet, VPN, atau DNS pribadi). HTTP 404 berarti artifact/versi itu memang tidak ada di repository tersebut."
+                )
+            )
+            return@runBlocking
+        }
         val dependency = try {
             getArtifact(groupId, artifactId, version)
         } catch (error: Exception) {
