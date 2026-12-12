@@ -62,6 +62,15 @@ tasks.register('createMockGoogleServices') {
 
 preBuild.dependsOn createMockGoogleServices
 
+// Tanpa secret GOOGLE_SERVICES_JSON (kunci tiruan), unggahan mapping Crashlytics ditolak server (HTTP 400) dan menggagalkan build release.
+if (System.getenv("GOOGLE_SERVICES_JSON")?.trim()?.isEmpty() != false) {
+    tasks.configureEach { t ->
+        if (t.name.startsWith("uploadCrashlyticsMappingFile")) {
+            t.enabled = false
+        }
+    }
+}
+
 /**
  * Strips embedded .dex entries from bundletool.jar to prevent R8 bytecode collision errors.
  */
