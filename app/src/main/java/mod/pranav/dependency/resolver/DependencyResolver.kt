@@ -14,7 +14,7 @@ import org.cosmic.ide.dependency.resolver.api.Artifact
 import org.cosmic.ide.dependency.resolver.api.EventReciever
 import org.cosmic.ide.dependency.resolver.api.Repository
 import org.cosmic.ide.dependency.resolver.eventReciever
-import org.cosmic.ide.dependency.resolver.getArtifact
+import org.cosmic.ide.dependency.resolver.initHost
 import org.cosmic.ide.dependency.resolver.okHttpClient
 import org.cosmic.ide.dependency.resolver.repositories
 import pro.sketchware.utility.FileUtil
@@ -105,6 +105,18 @@ class DependencyResolver(
         } finally {
             c.disconnect()
         }
+    }
+
+    /** Same as the library's getArtifact(), but without the `getPOM()!!` that crashed with a bare NPE. */
+    private fun safeGetArtifact(): Artifact? {
+        val artifact = initHost(Artifact(groupId, artifactId, version)) ?: return null
+        val pom = artifact.getPOM() ?: throw IllegalStateException(
+            "File POM ada di repository, tetapi tidak bisa dibaca: $groupId:$artifactId:$version\n\n" +
+                    diagnosePom(groupId, artifactId, version)
+        )
+        val packaging = pom.packaging
+        artifact.extension = if (packaging != null && packaging != "bundle") packaging else "jar"
+        return artifact
     }
 
     private fun httpGetText(url: String): Pair<Int, String> {
@@ -231,7 +243,7 @@ class DependencyResolver(
             return@runBlocking
         }
         val dependency = try {
-            getArtifact(groupId, artifactId, version)
+            safeGetArtifact()
         } catch (error: Exception) {
             callback.onResolutionError(
                 if (error is NullPointerException) IllegalStateException(
