@@ -448,4 +448,4 @@ public class LibraryDownloaderDialogFragment extends BottomSheetDialogFragment {
     public interface OnLibraryDownloadedTask {
         void invoke();
     }
-            }
+}
