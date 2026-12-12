@@ -12,12 +12,10 @@ import mod.hey.studios.util.Helper
 import mod.jbk.build.BuiltInLibraries
 import org.cosmic.ide.dependency.resolver.api.Artifact
 import org.cosmic.ide.dependency.resolver.api.EventReciever
-import org.cosmic.ide.dependency.resolver.api.MavenMetadata
 import org.cosmic.ide.dependency.resolver.api.Repository
 import org.cosmic.ide.dependency.resolver.eventReciever
 import org.cosmic.ide.dependency.resolver.getArtifact
 import org.cosmic.ide.dependency.resolver.repositories
-import org.cosmic.ide.dependency.resolver.xmlDeserializer
 import pro.sketchware.utility.FileUtil
 import java.io.File
 import java.nio.file.Files
@@ -96,15 +94,13 @@ class DependencyResolver(
     /** Hasil percobaan per repository, ditampilkan saat artifact tidak ditemukan. */
     private val attempts = java.util.concurrent.ConcurrentLinkedQueue<String>()
 
-    private fun httpGet(url: String): Pair<Int, String> {
+    private fun httpGet(url: String): Int {
         val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
         c.connectTimeout = 15_000
         c.readTimeout = 20_000
         c.setRequestProperty("User-Agent", "Sketchware-Pro")
         try {
-            val code = c.responseCode
-            val body = if (code in 200..299) c.inputStream.bufferedReader().use { it.readText() } else ""
-            return code to body
+            return c.responseCode
         } finally {
             c.disconnect()
         }
@@ -118,18 +114,12 @@ class DependencyResolver(
     private fun lookup(base: String, name: String, artifact: Artifact): Boolean {
         val dir = "$base/${artifact.groupId.replace('.', '/')}/${artifact.artifactId}"
         val v = artifact.version
-        val concrete = v.isNotEmpty() && v != "latest" && v.none { it in "[](),+$" }
-        val url = if (concrete) "$dir/$v/${artifact.artifactId}-$v.pom" else "$dir/maven-metadata.xml"
+        val url = "$dir/$v/${artifact.artifactId}-$v.pom"
         var reason = ""
         for (attempt in 1..2) {
             try {
-                val (code, body) = httpGet(url)
-                if (code in 200..299) {
-                    if (!concrete) {
-                        artifact.mavenMetadata = xmlDeserializer.readValue(body, MavenMetadata::class.java)
-                    }
-                    return true
-                }
+                val code = httpGet(url)
+                if (code in 200..299) return true
                 reason = "HTTP $code"
                 if (code < 500) break
             } catch (e: Exception) {
@@ -143,7 +133,12 @@ class DependencyResolver(
     private inner class LookupRepo(private val repoName: String, private val repoUrl: String) : Repository {
         override fun getName(): String = repoName
         override fun getURL(): String = repoUrl
-        override fun checkExists(artifact: Artifact): Boolean = lookup(repoUrl, repoName, artifact)
+        override fun checkExists(artifact: Artifact): Boolean {
+            val v = artifact.version
+            val concrete = v.isNotEmpty() && v != "latest" && v.none { it in "[](),+$" }
+            // Versi rentang/kosong butuh maven-metadata.xml; biarkan logika library yang membacanya.
+            return if (concrete) lookup(repoUrl, repoName, artifact) else super.checkExists(artifact)
+        }
     }
 
     open class DependencyResolverCallback : EventReciever() {
