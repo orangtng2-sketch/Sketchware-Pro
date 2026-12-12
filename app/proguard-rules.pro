@@ -204,3 +204,16 @@
 -keepclassmembers class org.xml.sax.helpers.** { *; }
 -keep class com.fasterxml.jackson.** { *; }
 -keep class org.jetbrains.kotlin.ir.** { *; }
+
+# ----------------------------------------------------------------------------
+# 14. Dependency resolver (Jackson XML + Kotlin data classes)
+# Without these rules R8 strips the constructors and kotlin.Metadata of the POM model
+# classes in release builds, so jackson-module-kotlin finds no creator and fails with
+# "Cannot construct instance of ProjectObjectModel (no Creators ...)".
+# ----------------------------------------------------------------------------
+-keep class org.cosmic.ide.dependency.resolver.** { *; }
+-keep class kotlin.Metadata { *; }
+-keep class kotlin.reflect.** { *; }
+-keep class kotlin.jvm.internal.DefaultConstructorMarker { *; }
+-keep class com.fasterxml.jackson.module.kotlin.** { *; }
+-dontwarn kotlin.reflect.**
