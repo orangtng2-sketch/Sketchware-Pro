@@ -51,6 +51,12 @@ tasks.register('createMockGoogleServices') {
 }"""
             mockFile.text = mockContent
         }
+        // assembleRelease juga membutuhkan google-services.json; tanpa secret, pakai mock yang sama.
+        def releaseMockFile = file("src/release/google-services.json")
+        if (!releaseMockFile.exists()) {
+            releaseMockFile.parentFile.mkdirs()
+            releaseMockFile.text = mockFile.text
+        }
     }
 }
 
